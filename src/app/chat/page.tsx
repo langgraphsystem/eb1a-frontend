@@ -8,23 +8,114 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import { API_BASE_URL, EventType, type AGUIEvent, type Message } from "@/lib/agui";
+import { API_BASE_URL, EventType, type AGUIEvent, type Message, type Case, fetchCases } from "@/lib/agui";
+
+// LocalStorage key prefix for chat history
+const CHAT_HISTORY_PREFIX = "eb1a_chat_history_";
+
+// Helper functions for localStorage
+function loadChatHistory(caseId: string): Message[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const stored = localStorage.getItem(`${CHAT_HISTORY_PREFIX}${caseId}`);
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      // Convert timestamp strings back to Date objects
+      return parsed.map((msg: Message & { timestamp: string }) => ({
+        ...msg,
+        timestamp: new Date(msg.timestamp),
+      }));
+    }
+  } catch (e) {
+    console.error("Failed to load chat history:", e);
+  }
+  return [];
+}
+
+function saveChatHistory(caseId: string, messages: Message[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    // Don't save streaming messages
+    const toSave = messages.filter((m) => !m.isStreaming);
+    localStorage.setItem(`${CHAT_HISTORY_PREFIX}${caseId}`, JSON.stringify(toSave));
+  } catch (e) {
+    console.error("Failed to save chat history:", e);
+  }
+}
+
+function getWelcomeMessage(): Message {
+  return {
+    id: "welcome",
+    role: "assistant",
+    content: "Привет! Я ваш AI-ассистент по иммиграционным вопросам EB-1A. Чем могу помочь?",
+    timestamp: new Date(),
+  };
+}
 
 export default function ChatPage() {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: "welcome",
-      role: "assistant",
-      content: "Привет! Я ваш AI-ассистент по иммиграционным вопросам EB-1A. Чем могу помочь?",
-      timestamp: new Date(),
-    },
-  ]);
+  // Case management
+  const [cases, setCases] = useState<Case[]>([]);
+  const [selectedCaseId, setSelectedCaseId] = useState<string>("");
+  const [casesLoading, setCasesLoading] = useState(true);
+  const [casesError, setCasesError] = useState<string | null>(null);
+
+  // Chat state
+  const [messages, setMessages] = useState<Message[]>([getWelcomeMessage()]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [currentStep, setCurrentStep] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Load cases on mount
+  useEffect(() => {
+    async function loadCases() {
+      try {
+        setCasesLoading(true);
+        const data = await fetchCases();
+        setCases(data);
+        // Select first case by default or from localStorage
+        if (data.length > 0) {
+          const savedCaseId = localStorage.getItem("eb1a_selected_case");
+          const validCase = data.find((c) => c.id === savedCaseId);
+          setSelectedCaseId(validCase ? validCase.id : data[0].id);
+        }
+      } catch (e) {
+        setCasesError((e as Error).message);
+      } finally {
+        setCasesLoading(false);
+      }
+    }
+    loadCases();
+  }, []);
+
+  // Load chat history when case changes
+  useEffect(() => {
+    if (selectedCaseId) {
+      // Save selected case to localStorage
+      localStorage.setItem("eb1a_selected_case", selectedCaseId);
+
+      // Load chat history for this case
+      const history = loadChatHistory(selectedCaseId);
+      if (history.length > 0) {
+        setMessages(history);
+      } else {
+        setMessages([getWelcomeMessage()]);
+      }
+    }
+  }, [selectedCaseId]);
+
+  // Save chat history when messages change
+  useEffect(() => {
+    if (selectedCaseId && messages.length > 0) {
+      // Don't save if only welcome message or contains streaming
+      const hasStreaming = messages.some((m) => m.isStreaming);
+      if (!hasStreaming && messages.length > 1) {
+        saveChatHistory(selectedCaseId, messages);
+      }
+    }
+  }, [selectedCaseId, messages]);
 
   // Auto-scroll to bottom
   useEffect(() => {
@@ -33,8 +124,14 @@ export default function ChatPage() {
     }
   }, [messages]);
 
+  const handleCaseChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const newCaseId = e.target.value;
+    setSelectedCaseId(newCaseId);
+    setError(null);
+  };
+
   const handleSubmit = useCallback(async () => {
-    if (!input.trim() || isLoading) return;
+    if (!input.trim() || isLoading || !selectedCaseId) return;
 
     const userMessage: Message = {
       id: `user-${Date.now()}`,
@@ -73,7 +170,7 @@ export default function ChatPage() {
         body: JSON.stringify({
           agent_name: "mega_agent",
           prompt: userMessage.content,
-          case_id: "e01cbc87-e008-409d-8464-0064792a816d",
+          case_id: selectedCaseId,
         }),
         signal: abortControllerRef.current.signal,
       });
@@ -168,7 +265,7 @@ export default function ChatPage() {
       setCurrentStep(null);
       abortControllerRef.current = null;
     }
-  }, [input, isLoading]);
+  }, [input, isLoading, selectedCaseId]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -184,24 +281,81 @@ export default function ChatPage() {
     }
   };
 
+  const clearHistory = () => {
+    if (selectedCaseId) {
+      localStorage.removeItem(`${CHAT_HISTORY_PREFIX}${selectedCaseId}`);
+      setMessages([getWelcomeMessage()]);
+    }
+  };
+
+  // Get selected case info
+  const selectedCase = cases.find((c) => c.id === selectedCaseId);
+
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
-      <div className="border-b border-border p-4 flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold">Chat with AI Agent</h1>
-          <p className="text-sm text-muted-foreground">
-            Ask questions about your EB-1A case
-          </p>
+      <div className="border-b border-border p-4">
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <h1 className="text-xl font-semibold">Chat with AI Agent</h1>
+            <p className="text-sm text-muted-foreground">
+              Ask questions about your EB-1A case
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {currentStep && (
+              <Badge variant="outline" className="animate-pulse">
+                {currentStep}
+              </Badge>
+            )}
+            <Badge variant="secondary">GPT-5.1</Badge>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
-          {currentStep && (
-            <Badge variant="outline" className="animate-pulse">
-              {currentStep}
-            </Badge>
+
+        {/* Case Selector */}
+        <div className="flex items-center gap-3">
+          <label className="text-sm font-medium text-muted-foreground">
+            Case:
+          </label>
+          {casesLoading ? (
+            <Skeleton className="h-9 w-[300px]" />
+          ) : casesError ? (
+            <span className="text-sm text-destructive">Error: {casesError}</span>
+          ) : (
+            <select
+              value={selectedCaseId}
+              onChange={handleCaseChange}
+              className="flex h-9 w-full max-w-md rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {cases.length === 0 ? (
+                <option value="">No cases found</option>
+              ) : (
+                cases.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.client_name || "Unnamed"} - {c.status} ({c.id.slice(0, 8)}...)
+                  </option>
+                ))
+              )}
+            </select>
           )}
-          <Badge variant="secondary">GPT-5.1</Badge>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={clearHistory}
+            title="Clear chat history for this case"
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+            </svg>
+          </Button>
         </div>
+
+        {selectedCase && (
+          <div className="mt-2 text-xs text-muted-foreground">
+            Created: {new Date(selectedCase.created_at).toLocaleDateString()} |
+            Updated: {new Date(selectedCase.updated_at).toLocaleDateString()}
+          </div>
+        )}
       </div>
 
       {/* Messages */}
@@ -271,9 +425,9 @@ export default function ChatPage() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Задайте вопрос об EB-1A..."
+            placeholder={selectedCaseId ? "Задайте вопрос об EB-1A..." : "Выберите кейс для начала..."}
             className="min-h-[60px] max-h-[200px] resize-none"
-            disabled={isLoading}
+            disabled={isLoading || !selectedCaseId}
           />
           {isLoading ? (
             <Button variant="destructive" onClick={stopGeneration}>
@@ -292,7 +446,7 @@ export default function ChatPage() {
               </svg>
             </Button>
           ) : (
-            <Button onClick={handleSubmit} disabled={!input.trim()}>
+            <Button onClick={handleSubmit} disabled={!input.trim() || !selectedCaseId}>
               <svg
                 className="w-4 h-4"
                 fill="none"
